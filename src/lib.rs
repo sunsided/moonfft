@@ -23,12 +23,14 @@
 
 pub mod analysis;
 pub mod coeffs;
+pub mod crater;
 pub mod formula;
 pub mod grid;
 pub mod ldem;
 pub mod legendre;
 pub mod splat;
 pub mod synthesis;
+pub mod wavelet;
 
 /// Radius of the IAU lunar reference sphere in metres; heights are measured from it.
 pub const REFERENCE_RADIUS: f64 = 1_737_400.0;

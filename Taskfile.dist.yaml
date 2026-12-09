@@ -95,6 +95,27 @@ tasks:
       - cargo build --release --bin moonfft
       - nice -n 19 {{.BIN}} splat data/ldem_4.lbl {{ .CLI_ARGS | default "gauss 90 800 30 10 3" }}
 
+  wavelet:
+    desc: "Wavelet k-term experiment on ldem_16 (task wavelet -- cdf97 90 6 50000 200000)"
+    deps: [data]
+    preconditions: *cargo
+    cmds:
+      - cargo build --release --bin moonfft
+      - nice -n 19 {{.BIN}} wavelet data/ldem_16.lbl {{ .CLI_ARGS | default "cdf97 90 6 50000 100000 200000 400000 800000" }}
+
+  craters:
+    desc: "Craterlet bound from the LU1319373 catalogue on ldem_16 (task craters -- 90 2000 30000)"
+    deps: [data]
+    preconditions:
+      - sh: command -v cargo
+        msg: "cargo not found — install Rust from https://rustup.rs/"
+      - sh: command -v unrar
+        msg: "unrar not found; the catalogue is a RAR archive"
+    cmds:
+      - test -f data/LU1319373.txt || (cd data && curl -fsSL -o LU1319373.rar 'https://zenodo.org/api/records/4983248/files/LU1319373_Wang&Wu_2021.rar/content' && unrar p -inul LU1319373.rar 'LU1319373_Wang & Wu_2021.txt' > LU1319373.txt && rm LU1319373.rar)
+      - cargo build --release --bin moonfft
+      - nice -n 19 {{.BIN}} craters data/ldem_16.lbl data/LU1319373.txt {{ .CLI_ARGS | default "90 2000 10000 30000 100000" }}
+
   wasm:build:
     desc: Build the browser viewer into dist/ (embeds the L=719 coefficients)
     preconditions: &wasm
