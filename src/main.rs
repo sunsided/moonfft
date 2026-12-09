@@ -10,7 +10,7 @@ use moonfft::coeffs::Coeffs;
 use moonfft::grid::Grid;
 use moonfft::real;
 use moonfft::synthesis::{self, Evaluator};
-use moonfft::{REFERENCE_RADIUS, analysis, ldem};
+use moonfft::{REFERENCE_RADIUS, analysis, ldem, splat};
 
 /// Result type of every subcommand.
 type Res = Result<(), Box<dyn Error>>;
@@ -23,6 +23,10 @@ const USAGE: &str = "usage:
   moonfft compare  <coeffs> <reference>             per-degree comparison of two models
   moonfft residual <coeffs> <ldem.lbl> <lmax>...    RMS/max of LDEM minus model at each lmax
   moonfft formula  <coeffs> [lmax]                  write the series out, one term per line
+  moonfft splat    <ldem.lbl> gauss|crater <L0> <steps> <gain m²>... [--save=<out>]
+                   fit splats (Gaussians, or crater-shaped differences of Gaussians) to
+                   the LDEM minus its degree-L0 expansion and compare parameter counts
+                   with a pure spherical-harmonic fit
 <coeffs> is our .bin or a pyshtools .bshc[.gz] file.";
 
 fn main() {
@@ -40,6 +44,9 @@ fn main() {
             .and_then(|l| formula(coeffs, Some(l))),
         ["residual", coeffs, lbl, degrees @ ..] if !degrees.is_empty() => {
             residual(coeffs, lbl, degrees)
+        }
+        ["splat", lbl, kernel, l0, steps, gains @ ..] if !gains.is_empty() => {
+            splat(lbl, kernel, l0, steps, gains)
         }
         _ => Err(USAGE.into()),
     };
@@ -208,4 +215,149 @@ h(φ, λ) =",
     }
 
     Ok(out.flush()?)
+}
+
+/// Gaussian-splat experiment: how many numbers do splats need for a given misfit, compared
+/// with spherical harmonics on the same grid? `kernel` is `gauss` or `crater` (with halo).
+///
+/// The harmonic baseline is the exact expansion of the grid itself, truncated. Splats fit
+/// what the degree-`l0` expansion leaves; each `gain` (minimum mean-squared-error reduction
+/// per splat, m²) gives one model size. An argument `--save=<path>` among the gains writes
+/// the last model (base and splats) for the viewer.
+fn splat(lbl: &str, kernel: &str, l0: &str, steps: &str, gains: &[&str]) -> Res {
+    let (save, gains): (Vec<&str>, Vec<&str>) =
+        gains.iter().partition(|g| g.starts_with("--save="));
+    let save = save.last().and_then(|s| s.strip_prefix("--save="));
+    let (l0, steps): (usize, usize) = (l0.parse()?, steps.parse()?);
+    if l0 == 0 {
+        return Err("L0 must be at least 1: the widest splat is 1/L0 radians".into());
+    }
+
+    let halo = match kernel {
+        "gauss" => false,
+        "crater" => true,
+        _ => return Err(format!("unknown kernel {kernel:?}: gauss or crater").into()),
+    };
+    let dem = ldem::read(Path::new(lbl))?;
+    let lmax = dem.rows / 2 - 1;
+    let coeffs = analysis::analyze(&dem, lmax);
+    let baseline = harmonic_baseline(&dem, &coeffs, l0, lmax);
+
+    let base = synthesis::grid(&coeffs.truncate(l0), dem.rows, dem.cols);
+    let target = Grid {
+        rows: dem.rows,
+        cols: dem.cols,
+        data: dem
+            .data
+            .iter()
+            .zip(&base.data)
+            .map(|(d, b)| d - b)
+            .collect(),
+    };
+    let lattice = splat::Lattice::new(dem.rows, dem.cols);
+    let sigma = lattice.row_step()..=1.0 / real(l0);
+    println!(
+        "\nsplats on the L={l0} residual (rms {:.1} m), σ {:.2}..{:.2} km, {steps} Adam steps",
+        lattice.rms(&target),
+        sigma.start() * REFERENCE_RADIUS / 1e3,
+        sigma.end() * REFERENCE_RADIUS / 1e3,
+    );
+    println!(
+        "{:>8} {:>8} {:>10} {:>10} {:>9} {:>8} {:>7} {:>6}",
+        "gain m²", "splats", "greedy m", "adam m", "params", "SH ≈ L", "SH par", "ratio"
+    );
+    let mut last = Vec::new();
+    for gain in &gains {
+        let started = Instant::now();
+        let mut splats = splat::fit::greedy(&target, &lattice, &sigma, gain.parse()?, halo);
+        let fit = |splats: &mut Vec<splat::Splat>, steps| {
+            splat::fit::refine(splats, &target, &lattice, &sigma, (steps, 0.02), halo)
+        };
+        let greedy_rms = fit(&mut splats, 0)[0];
+        let rms = fit(&mut splats, steps)
+            .last()
+            .copied()
+            .unwrap_or(greedy_rms);
+        let params = (l0 + 1).pow(2) + splat::params(halo) * splats.len();
+        let (degree, sh_params, ratio) = match equivalent_degree(&baseline, rms) {
+            Some(l) => {
+                let p = (l + 1.0).powi(2);
+                (
+                    format!("{l:.0}"),
+                    format!("{p:.0}"),
+                    format!("{:.2}", p / real(params)),
+                )
+            }
+            None => (format!(">{lmax}"), "-".into(), "-".into()),
+        };
+        println!(
+            "{gain:>8} {:>8} {greedy_rms:>10.2} {rms:>10.2} {params:>9} {degree:>8} {sh_params:>7} {ratio:>6}   ({:.1} s)",
+            splats.len(),
+            started.elapsed().as_secs_f64()
+        );
+        last = splats;
+    }
+
+    if let Some(path) = save {
+        let model = splat::model::Model {
+            base: coeffs.truncate(l0),
+            splats: last,
+        };
+        model.save(Path::new(path))?;
+        println!("saved {} splats on L={l0} to {path}", model.splats.len());
+    }
+
+    Ok(())
+}
+
+/// RMS misfit of the truncated expansion at degrees from `l0` to `lmax`, printed as a table.
+fn harmonic_baseline(dem: &Grid, coeffs: &Coeffs, l0: usize, lmax: usize) -> Vec<(f64, f64)> {
+    println!("harmonic baseline on the {}×{} grid", dem.rows, dem.cols);
+    println!("{:>5} {:>9} {:>10}", "L", "params", "rms (m)");
+    let mut degrees: Vec<usize> = (l0..lmax).step_by(10).collect();
+    degrees.push(lmax);
+
+    degrees
+        .into_iter()
+        .map(|l| {
+            let model = synthesis::grid(&coeffs.truncate(l), dem.rows, dem.cols);
+            let (rms, _) = misfit(dem, &model);
+            println!("{l:>5} {:>9} {rms:>10.2}", (l + 1).pow(2));
+            (real(l), rms)
+        })
+        .collect()
+}
+
+/// Degree at which the harmonic baseline reaches `rms`, interpolating log RMS linearly in L;
+/// `None` when even the highest degree is worse (including `rms` of zero).
+fn equivalent_degree(baseline: &[(f64, f64)], rms: f64) -> Option<f64> {
+    if rms >= baseline.first()?.1 {
+        return Some(baseline[0].0);
+    }
+
+    if rms <= 0.0 {
+        return None;
+    }
+
+    baseline.windows(2).find_map(|w| {
+        let ((l1, r1), (l2, r2)) = (w[0], w[1]);
+        // A flat stretch (r1 == r2) cannot bracket a lower rms; skip it rather than divide by 0.
+        (r1 > r2 && r1 >= rms && rms >= r2)
+            .then(|| l1 + (l2 - l1) * (r1 / rms).ln() / (r1 / r2).ln())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equivalent_degree_interpolates_and_stays_finite() {
+        let baseline = [(90.0, 700.0), (100.0, 700.0), (110.0, 600.0)];
+        let l = equivalent_degree(&baseline, 650.0).expect("650 m lies between 700 and 600");
+        assert!(l > 100.0 && l < 110.0, "{l}");
+        assert_eq!(equivalent_degree(&baseline, 800.0), Some(90.0));
+        assert_eq!(equivalent_degree(&baseline, 500.0), None);
+        assert_eq!(equivalent_degree(&baseline, 0.0), None);
+    }
 }

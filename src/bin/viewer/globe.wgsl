@@ -16,6 +16,8 @@ struct Uniforms {
     params: vec4<f32>,
     // Synthetic detail: largest crater cell size on the unit sphere (π/L), 1 if enabled.
     detail: vec4<f32>,
+    // Heights in metres of the first and last palette stop (z, w unused).
+    range: vec4<f32>,
     // Palette stops in linear light, evenly spaced over the height range (w unused).
     stops: array<vec4<f32>, 8>,
 };
@@ -28,8 +30,6 @@ struct Uniforms {
 const PI: f32 = 3.14159265358979;
 const TAU: f32 = 6.28318530717959;
 const AMBIENT: f32 = 0.035;
-const HEIGHT_MIN: f32 = -9200.0;
-const HEIGHT_MAX: f32 = 10800.0;
 // Most synthetic crater octaves; each halves the cell size.
 const DETAIL_OCTAVES: i32 = 8;
 // Fraction of cells (out of 256) that hold a crater.
@@ -46,7 +46,7 @@ fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 // Palette colour for a height, linear light.
 fn palette(height: f32) -> vec3<f32> {
     let count = i32(u.params.z);
-    let t = clamp((height - HEIGHT_MIN) / (HEIGHT_MAX - HEIGHT_MIN), 0.0, 1.0);
+    let t = clamp((height - u.range.x) / (u.range.y - u.range.x), 0.0, 1.0);
     let pos = t * f32(count - 1);
     let lower = min(i32(pos), count - 2);
     return mix(u.stops[lower].rgb, u.stops[lower + 1].rgb, pos - f32(lower));

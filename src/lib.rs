@@ -27,6 +27,7 @@ pub mod formula;
 pub mod grid;
 pub mod ldem;
 pub mod legendre;
+pub mod splat;
 pub mod synthesis;
 
 /// Radius of the IAU lunar reference sphere in metres; heights are measured from it.

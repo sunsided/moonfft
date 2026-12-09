@@ -1,5 +1,8 @@
 //! Height field synthesised from the coefficients, plus its slopes, for fast shading.
 //!
+//! The field is one of three [`Basis`] choices: the truncated harmonic expansion, a fitted
+//! splat model (see [`moonfft::splat`]), or the difference between the two.
+//!
 //! Synthesis runs on a background thread ([`Worker`]); the UI keeps showing the previous
 //! terrain until the new one arrives. In the browser there are no threads: the request runs
 //! inline at the start of the next frame, after the spinner has been drawn once.
@@ -12,6 +15,8 @@ use std::time::Duration;
 use web_time::Instant;
 
 use moonfft::coeffs::Coeffs;
+use moonfft::grid::Grid;
+use moonfft::splat::model::Model;
 use moonfft::synthesis::{self, Evaluator};
 use moonfft::{REFERENCE_RADIUS, real};
 
@@ -27,8 +32,10 @@ pub struct Terrain {
     slope_east: Vec<f32>,
     /// Northward slope `∂h/∂y` (dimensionless), row-major.
     slope_north: Vec<f32>,
-    /// Degree the terrain was synthesised at.
+    /// Degree the harmonics were truncated at (unused for [`Basis::Splats`]).
     pub lmax: usize,
+    /// What the heights describe.
+    pub basis: Basis,
     /// Wall time the synthesis took.
     pub elapsed: Duration,
 }
@@ -44,11 +51,46 @@ pub struct Sample {
     pub north: f32,
 }
 
+/// Which description of the surface the terrain shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basis {
+    /// The spherical-harmonic expansion truncated at the chosen degree.
+    Harmonics,
+    /// The splat model: low-degree harmonics plus Gaussian splats.
+    Splats,
+    /// Splat model minus the harmonic expansion at the chosen degree.
+    Difference,
+}
+
+/// One synthesis request: truncation degree and basis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    /// Harmonic truncation degree.
+    pub lmax: usize,
+    /// What to synthesise.
+    pub basis: Basis,
+}
+
 impl Terrain {
-    /// Synthesises the expansion truncated at `lmax` on a `rows × 2·rows` grid.
-    fn synthesize(coeffs: &Coeffs, lmax: usize, rows: usize) -> Self {
+    /// Synthesises `request` on a `rows × 2·rows` grid.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `request` needs a splat model and `splats` is `None`.
+    fn synthesize(coeffs: &Coeffs, splats: Option<&Model>, request: Request, rows: usize) -> Self {
         let start = Instant::now();
-        let grid = synthesis::grid(&coeffs.truncate(lmax), rows, 2 * rows);
+        let cols = 2 * rows;
+        let harmonics = || synthesis::grid(&coeffs.truncate(request.lmax), rows, cols);
+        let model = || {
+            splats
+                .expect("splat bases are only offered with a model")
+                .grid(rows, cols)
+        };
+        let grid = match request.basis {
+            Basis::Harmonics => harmonics(),
+            Basis::Splats => model(),
+            Basis::Difference => difference(&model(), &harmonics()),
+        };
         #[expect(
             clippy::cast_possible_truncation,
             reason = "heights fit f32 at mm precision"
@@ -66,7 +108,8 @@ impl Terrain {
             height,
             slope_east,
             slope_north,
-            lmax,
+            lmax: request.lmax,
+            basis: request.basis,
             elapsed: start.elapsed(),
         }
     }
@@ -124,6 +167,20 @@ impl Terrain {
     }
 }
 
+/// `a − b` as a radius grid, offset by the reference radius so it reads as a height.
+fn difference(a: &Grid, b: &Grid) -> Grid {
+    Grid {
+        rows: a.rows,
+        cols: a.cols,
+        data: a
+            .data
+            .iter()
+            .zip(&b.data)
+            .map(|(x, y)| x - y + REFERENCE_RADIUS)
+            .collect(),
+    }
+}
+
 /// Central-difference slopes `(east, north)` of a height grid on the lunar sphere.
 fn slopes(height: &[f32], rows: usize, cols: usize) -> (Vec<f32>, Vec<f32>) {
     let mut east = vec![0.0; height.len()];
@@ -157,6 +214,8 @@ pub type Job = (Terrain, Evaluator);
 pub struct Worker {
     /// Full-degree coefficients, shared read-only with worker threads.
     coeffs: Arc<Coeffs>,
+    /// Fitted splat model, if one was loaded.
+    splats: Option<Arc<Model>>,
     /// Grid rows used for every synthesis.
     rows: usize,
     /// Results tagged with their request number.
@@ -167,19 +226,20 @@ pub struct Worker {
     latest: u64,
     /// Whether a request is still running.
     pub busy: bool,
-    /// Request deferred to the next [`Self::poll`] where threads are unavailable: id, degree.
-    deferred: Option<(u64, usize)>,
+    /// Request deferred to the next [`Self::poll`] where threads are unavailable.
+    deferred: Option<(u64, Request)>,
 }
 
 impl Worker {
     /// Creates a worker. Grids get enough rows to resolve the full degree, and at least 1024.
     #[must_use]
-    pub fn new(coeffs: Coeffs) -> Self {
+    pub fn new(coeffs: Coeffs, splats: Option<Model>) -> Self {
         let (tx, rx) = channel();
         let rows = (coeffs.lmax + 1).max(1024);
 
         Self {
             coeffs: Arc::new(coeffs),
+            splats: splats.map(Arc::new),
             rows,
             rx,
             tx,
@@ -195,25 +255,32 @@ impl Worker {
         &self.coeffs
     }
 
-    /// Starts synthesising at degree `lmax`, superseding any running request.
-    pub fn request(&mut self, lmax: usize, ctx: &eframe::egui::Context) {
+    /// The splat model, if one was loaded.
+    #[must_use]
+    pub fn splats(&self) -> Option<&Model> {
+        self.splats.as_deref()
+    }
+
+    /// Starts synthesising `request`, superseding any running request.
+    pub fn request(&mut self, request: Request, ctx: &eframe::egui::Context) {
         self.latest += 1;
         self.busy = true;
         if cfg!(target_arch = "wasm32") {
-            self.deferred = Some((self.latest, lmax));
+            self.deferred = Some((self.latest, request));
             ctx.request_repaint();
             return;
         }
 
-        let (id, rows, coeffs, tx, ctx) = (
+        let (id, rows, coeffs, splats, tx, ctx) = (
             self.latest,
             self.rows,
             self.coeffs.clone(),
+            self.splats.clone(),
             self.tx.clone(),
             ctx.clone(),
         );
         std::thread::spawn(move || {
-            run(id, lmax, rows, &coeffs, &tx);
+            run(id, request, rows, (&coeffs, splats.as_deref()), &tx);
             ctx.request_repaint();
         });
     }
@@ -222,8 +289,9 @@ impl Worker {
     ///
     /// Runs a deferred request first, blocking this frame.
     pub fn poll(&mut self) -> Option<Job> {
-        if let Some((id, lmax)) = self.deferred.take() {
-            run(id, lmax, self.rows, &self.coeffs, &self.tx);
+        if let Some((id, request)) = self.deferred.take() {
+            let sources = (self.coeffs.as_ref(), self.splats.as_deref());
+            run(id, request, self.rows, sources, &self.tx);
         }
 
         let mut newest = None;
@@ -238,10 +306,16 @@ impl Worker {
     }
 }
 
-/// Synthesises request `id` at degree `lmax` and sends the result to `tx`.
-fn run(id: u64, lmax: usize, rows: usize, coeffs: &Coeffs, tx: &Sender<(u64, Job)>) {
-    let terrain = Terrain::synthesize(coeffs, lmax, rows);
-    let evaluator = Evaluator::new(coeffs.truncate(lmax));
+/// Synthesises `request` (number `id`) and sends the result to `tx`.
+fn run(
+    id: u64,
+    request: Request,
+    rows: usize,
+    (coeffs, splats): (&Coeffs, Option<&Model>),
+    tx: &Sender<(u64, Job)>,
+) {
+    let terrain = Terrain::synthesize(coeffs, splats, request, rows);
+    let evaluator = Evaluator::new(coeffs.truncate(request.lmax));
     // The UI may have closed; then nobody needs the result.
     let _ = tx.send((id, (terrain, evaluator)));
 }

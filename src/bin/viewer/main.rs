@@ -34,12 +34,13 @@ use web_time::Instant;
 
 use eframe::egui::{self, Color32, RichText, Sense, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use moonfft::coeffs::Coeffs;
+use moonfft::splat::model::Model;
 use moonfft::synthesis::Evaluator;
 use moonfft::{REFERENCE_RADIUS, real};
 
 use crate::render::{Look, Palette, View};
 use crate::spin::Spin;
-use crate::terrain::{Terrain, Worker};
+use crate::terrain::{Basis, Request, Terrain, Worker};
 
 /// Allowed globe zoom: disc radius as a fraction of half the shorter view side.
 const ZOOM_RANGE: std::ops::RangeInclusive<f64> = 0.4..=40.0;
@@ -65,6 +66,7 @@ fn main() {
 fn create_app(
     cc: &eframe::CreationContext<'_>,
     coeffs: Coeffs,
+    splats: Option<Model>,
 ) -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
     theme::apply(&cc.egui_ctx);
     let state = cc
@@ -73,7 +75,7 @@ fn create_app(
         .ok_or("the viewer needs the wgpu renderer")?;
     gpu::install(state);
 
-    Ok(Box::new(App::new(coeffs, &cc.egui_ctx)))
+    Ok(Box::new(App::new(coeffs, splats, &cc.egui_ctx)))
 }
 
 /// Which projection the central view shows.
@@ -95,8 +97,8 @@ struct Cached<K> {
     key: K,
 }
 
-/// Inputs that determine the map image: degree, look.
-type MapKey = (usize, Look);
+/// Inputs that determine the map image: degree, basis, look.
+type MapKey = (usize, Basis, Look);
 
 /// A point under the cursor with its exact height.
 struct Probe {
@@ -124,8 +126,10 @@ struct App {
     rms: Vec<f64>,
     /// Truncation degree selected in the UI.
     degree: usize,
-    /// Degree last sent to the worker.
-    requested: usize,
+    /// What the surface shows: harmonics, splats, or their difference.
+    basis: Basis,
+    /// Request last sent to the worker.
+    requested: Request,
     /// Colouring and lighting.
     look: Look,
     /// Globe camera.
@@ -146,11 +150,15 @@ struct App {
 
 impl App {
     /// Creates the app and starts synthesising the default view.
-    fn new(coeffs: Coeffs, ctx: &egui::Context) -> Self {
+    fn new(coeffs: Coeffs, splats: Option<Model>, ctx: &egui::Context) -> Self {
         let rms = coeffs.degree_power().iter().map(|p| p.sqrt()).collect();
         let degree = coeffs.lmax.min(719);
-        let mut worker = Worker::new(coeffs);
-        worker.request(degree, ctx);
+        let mut worker = Worker::new(coeffs, splats);
+        let requested = Request {
+            lmax: degree,
+            basis: Basis::Harmonics,
+        };
+        worker.request(requested, ctx);
 
         Self {
             worker,
@@ -158,7 +166,8 @@ impl App {
             evaluator: None,
             rms,
             degree,
-            requested: degree,
+            basis: Basis::Harmonics,
+            requested,
             look: Look {
                 palette: Palette::Regolith,
                 exaggeration: 3.0,
@@ -192,10 +201,25 @@ impl App {
             self.probe = None;
         }
 
+        let wanted = Request {
+            lmax: self.degree,
+            basis: self.basis,
+        };
         let settled = !ui.input(|i| i.pointer.any_down());
-        if settled && self.degree != self.requested {
-            self.requested = self.degree;
-            self.worker.request(self.degree, ui.ctx());
+        if settled && wanted != self.requested {
+            self.requested = wanted;
+            self.worker.request(wanted, ui.ctx());
+        }
+    }
+
+    /// The look with the palette the current basis needs: differences use the diverging one.
+    fn effective_look(&self) -> Look {
+        match self.basis {
+            Basis::Difference => Look {
+                palette: Palette::Difference,
+                ..self.look
+            },
+            Basis::Harmonics | Basis::Splats => self.look,
         }
     }
 }
@@ -231,6 +255,11 @@ impl App {
         ui.add_space(14.0);
 
         self.degree_section(ui);
+        if self.worker.splats().is_some() {
+            section(ui, "Basis");
+            self.basis_section(ui);
+        }
+
         section(ui, "Surface");
         self.look_section(ui);
         section(ui, "View");
@@ -277,7 +306,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
-                        RichText::new(format!("synthesising L = {}", self.requested))
+                        RichText::new(format!("synthesising L = {}", self.requested.lmax))
                             .color(theme::MUTED),
                     );
                 });
@@ -289,6 +318,38 @@ impl App {
             ),
             (None, false) => {}
         }
+    }
+
+    /// Switch between harmonics, the splat model and their difference, with model stats.
+    fn basis_section(&mut self, ui: &mut Ui) {
+        let Some(model) = self.worker.splats() else {
+            return;
+        };
+
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.basis, Basis::Harmonics, "Harmonics");
+            ui.selectable_value(&mut self.basis, Basis::Splats, "Splats");
+            ui.selectable_value(&mut self.basis, Basis::Difference, "Difference");
+        });
+        stat(
+            ui,
+            "splat model",
+            &format!(
+                "{} on L={}",
+                group_thousands(model.splats.len()),
+                model.base.lmax
+            ),
+        );
+        stat(ui, "values", &group_thousands(model.params()));
+        let hint = match self.basis {
+            Basis::Harmonics => "the series truncated at L".to_owned(),
+            Basis::Splats => format!(
+                "L={} harmonics plus Gaussian splats; L is ignored",
+                model.base.lmax
+            ),
+            Basis::Difference => "splats minus harmonics at L; blue lower, red higher".to_owned(),
+        };
+        ui.label(RichText::new(hint).small().color(theme::MUTED));
     }
 
     /// Palette, exaggeration and sun controls.
@@ -396,6 +457,8 @@ impl App {
         let Some(evaluator) = &mut self.evaluator else {
             return;
         };
+        let model = self.worker.splats();
+        let basis = self.terrain.as_ref().map_or(Basis::Harmonics, |t| t.basis);
         let (lat, lon) = (lat.to_degrees(), lon.to_degrees().rem_euclid(360.0));
         let due = self.probe.as_ref().is_none_or(|p| {
             let moved = (p.lat - lat).abs() + (p.lon - lon).abs() > 1e-3;
@@ -403,7 +466,11 @@ impl App {
         });
         if due {
             let start = Instant::now();
-            let height = evaluator.height(lat, lon);
+            let height = match (basis, model) {
+                (Basis::Splats, Some(m)) => m.height(lat, lon),
+                (Basis::Difference, Some(m)) => m.height(lat, lon) - evaluator.height(lat, lon),
+                _ => evaluator.height(lat, lon),
+            };
             self.probe = Some(Probe {
                 lat,
                 lon,
@@ -432,7 +499,7 @@ impl App {
             detail: self.detail,
         };
         ui.painter()
-            .add(gpu::callback(frame, &self.look, &self.view));
+            .add(gpu::callback(frame, &self.effective_look(), &self.view));
         let points_per_km =
             f64::from(side_points / 2.0) * self.view.zoom / (REFERENCE_RADIUS / 1000.0);
         scale::draw(
@@ -502,10 +569,11 @@ impl App {
         let frame = egui::Rect::from_center_size(rect.center(), vec2(width, width / 2.0));
         let response = ui.allocate_rect(frame, Sense::hover());
 
-        let key = (terrain.lmax, self.look);
+        let look = self.effective_look();
+        let key = (terrain.lmax, terrain.basis, look);
         let cols = terrain.cols();
         let map = refresh(&mut self.map, ui.ctx(), "map", key, || {
-            render::map(terrain, &self.look, cols)
+            render::map(terrain, &look, cols)
         });
         ui.painter().image(
             map.id(),

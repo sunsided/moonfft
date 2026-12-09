@@ -16,9 +16,11 @@ use crate::terrain::Terrain;
 /// A 3-vector of f64.
 type Vec3 = [f64; 3];
 
-/// Height range covered by the palettes, metres (just beyond the lunar extremes).
-/// `globe.wgsl` repeats these values.
+/// Height range of the height palettes, metres (just beyond the lunar extremes).
 const HEIGHT_RANGE: (f32, f32) = (-9_200.0, 10_800.0);
+
+/// Signed height difference in metres mapped onto the [`Palette::Difference`] ramp.
+const DIFFERENCE_RANGE: (f32, f32) = (-600.0, 600.0);
 
 /// Light that reaches surfaces facing away from the sun, as a fraction of full light.
 /// `globe.wgsl` repeats this value.
@@ -31,10 +33,21 @@ pub enum Palette {
     Regolith,
     /// Deep indigo basins through teal and sand to pale highlands.
     Hypsometric,
+    /// Diverging blue–white–red for signed differences over [`DIFFERENCE_RANGE`].
+    Difference,
 }
 
 impl Palette {
-    /// sRGB colour stops at evenly spaced heights across [`HEIGHT_RANGE`].
+    /// Heights in metres that the first and last colour stops sit at.
+    #[must_use]
+    pub fn range(self) -> (f32, f32) {
+        match self {
+            Self::Regolith | Self::Hypsometric => HEIGHT_RANGE,
+            Self::Difference => DIFFERENCE_RANGE,
+        }
+    }
+
+    /// sRGB colour stops at evenly spaced heights across [`Self::range`].
     fn stops(self) -> &'static [[u8; 3]] {
         match self {
             Self::Regolith => &[
@@ -54,6 +67,13 @@ impl Palette {
                 [168, 84, 62],
                 [246, 236, 224],
             ],
+            Self::Difference => &[
+                [40, 70, 160],
+                [120, 160, 220],
+                [236, 236, 232],
+                [226, 140, 110],
+                [170, 40, 40],
+            ],
         }
     }
 
@@ -69,7 +89,8 @@ impl Palette {
     /// Linear-light colour for a height in metres.
     fn color(self, height: f32) -> [f32; 3] {
         let stops = self.stops();
-        let t = ((height - HEIGHT_RANGE.0) / (HEIGHT_RANGE.1 - HEIGHT_RANGE.0)).clamp(0.0, 1.0);
+        let (low, high) = self.range();
+        let t = ((height - low) / (high - low)).clamp(0.0, 1.0);
         let segments = u8::try_from(stops.len() - 1).expect("a handful of stops");
         let pos = t * f32::from(segments);
         #[expect(
