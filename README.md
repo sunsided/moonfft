@@ -147,3 +147,8 @@ The table has two separate effects:
 
 - LRO LOLA Team, LRO-L-LOLA-4-GDR-V1.0, NASA PDS.
 - M. Wieczorek, LOLA shape models, Zenodo, CC-BY-4.0.
+
+## License
+
+The code is licensed under the [EUPL-1.2](LICENSE). The LOLA data and the reference models
+keep their own terms (see Data).
