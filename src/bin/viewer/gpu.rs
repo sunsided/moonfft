@@ -38,6 +38,8 @@ struct Uniforms {
     params: [f32; 4],
     /// Synthetic detail: largest crater cell on the unit sphere (π/L), 1 if enabled.
     detail: [f32; 4],
+    /// Heights in metres of the first and last palette stop; `z`, `w` unused.
+    range: [f32; 4],
     /// Linear-light palette stops, `w` unused; only the first `params[2]` are used.
     stops: [[f32; 4]; MAX_STOPS],
 }
@@ -249,6 +251,7 @@ pub fn callback(frame: Frame, look: &Look, view: &View) -> egui::PaintCallback {
     let rot = view.matrix();
     let sun = look.sun();
     let stops = look.palette.linear_stops();
+    let (low, high) = look.palette.range();
     let mut uniforms = Uniforms {
         rot: rot.map(|c| pad(c.map(narrow))),
         sun: pad(sun.map(narrow)),
@@ -267,6 +270,7 @@ pub fn callback(frame: Frame, look: &Look, view: &View) -> egui::PaintCallback {
             0.0,
             0.0,
         ],
+        range: [low, high, 0.0, 0.0],
         stops: [[0.0; 4]; MAX_STOPS],
     };
     for (slot, stop) in uniforms.stops.iter_mut().zip(stops) {

@@ -23,7 +23,7 @@ const USAGE: &str = "usage:
   moonfft compare  <coeffs> <reference>             per-degree comparison of two models
   moonfft residual <coeffs> <ldem.lbl> <lmax>...    RMS/max of LDEM minus model at each lmax
   moonfft formula  <coeffs> [lmax]                  write the series out, one term per line
-  moonfft splat    <ldem.lbl> gauss|crater <L0> <steps> <gain m²>...
+  moonfft splat    <ldem.lbl> gauss|crater <L0> <steps> <gain m²>... [--save=<out>]
                    fit splats (Gaussians, or crater-shaped differences of Gaussians) to
                    the LDEM minus its degree-L0 expansion and compare parameter counts
                    with a pure spherical-harmonic fit
@@ -222,8 +222,12 @@ h(φ, λ) =",
 ///
 /// The harmonic baseline is the exact expansion of the grid itself, truncated. Splats fit
 /// what the degree-`l0` expansion leaves; each `gain` (minimum mean-squared-error reduction
-/// per splat, m²) gives one model size.
+/// per splat, m²) gives one model size. An argument `--save=<path>` among the gains writes
+/// the last model (base and splats) for the viewer.
 fn splat(lbl: &str, kernel: &str, l0: &str, steps: &str, gains: &[&str]) -> Res {
+    let (save, gains): (Vec<&str>, Vec<&str>) =
+        gains.iter().partition(|g| g.starts_with("--save="));
+    let save = save.last().and_then(|s| s.strip_prefix("--save="));
     let (l0, steps): (usize, usize) = (l0.parse()?, steps.parse()?);
     let halo = match kernel {
         "gauss" => false,
@@ -258,7 +262,8 @@ fn splat(lbl: &str, kernel: &str, l0: &str, steps: &str, gains: &[&str]) -> Res 
         "{:>8} {:>8} {:>10} {:>10} {:>9} {:>8} {:>7} {:>6}",
         "gain m²", "splats", "greedy m", "adam m", "params", "SH ≈ L", "SH par", "ratio"
     );
-    for gain in gains {
+    let mut last = Vec::new();
+    for gain in &gains {
         let started = Instant::now();
         let mut splats = splat::fit::greedy(&target, &lattice, &sigma, gain.parse()?, halo);
         let fit = |splats: &mut Vec<splat::Splat>, steps| {
@@ -286,6 +291,16 @@ fn splat(lbl: &str, kernel: &str, l0: &str, steps: &str, gains: &[&str]) -> Res 
             splats.len(),
             started.elapsed().as_secs_f64()
         );
+        last = splats;
+    }
+
+    if let Some(path) = save {
+        let model = splat::model::Model {
+            base: coeffs.truncate(l0),
+            splats: last,
+        };
+        model.save(Path::new(path))?;
+        println!("saved {} splats on L={l0} to {path}", model.splats.len());
     }
 
     Ok(())

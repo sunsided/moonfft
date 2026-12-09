@@ -17,6 +17,7 @@
 //! trigonometry and finds the pixels inside a splat's cut-off without scanning the grid.
 
 pub mod fit;
+pub mod model;
 
 use std::f64::consts::{PI, TAU};
 use std::ops::Range;

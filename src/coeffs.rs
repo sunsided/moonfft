@@ -104,17 +104,31 @@ impl Coeffs {
     /// Panics if `lmax` does not fit in a u32.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let mut w = BufWriter::new(File::create(path)?);
-        w.write_all(MAGIC)?;
-        w.write_all(
+        w.write_all(&self.to_bytes())?;
+
+        w.flush()
+    }
+
+    /// The file contents [`Self::save`] writes: magic, `lmax` as u32, then all `C`, then all
+    /// `S`, little-endian.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `lmax` does not fit a u32.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(MAGIC.len() + 4 + 8 * (self.c.len() + self.s.len()));
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(
             &u32::try_from(self.lmax)
                 .expect("lmax fits u32")
                 .to_le_bytes(),
-        )?;
+        );
         for v in self.c.iter().chain(&self.s) {
-            w.write_all(&v.to_le_bytes())?;
+            out.extend_from_slice(&v.to_le_bytes());
         }
 
-        w.flush()
+        out
     }
 
     /// Reads a file in our `MOONSH1` format, or a pyshtools `bshc` file (gzipped or not).

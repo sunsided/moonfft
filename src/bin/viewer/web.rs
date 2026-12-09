@@ -41,7 +41,7 @@ async fn run() -> Result<(), String> {
         .start(
             canvas,
             options(),
-            Box::new(|cc| crate::create_app(cc, coeffs)),
+            Box::new(|cc| crate::create_app(cc, coeffs, None)),
         )
         .await
         .map_err(|e| format!("{e:?}"))

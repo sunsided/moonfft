@@ -1,9 +1,13 @@
 //! Desktop entry point: coefficients from a file, a native window.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use moonfft::coeffs::Coeffs;
+use moonfft::splat::model::Model;
+
+/// Splat model shown as an alternative basis when present (`task splat -- … --save=…`).
+const SPLAT_PATH: &str = "data/splats.bin";
 
 /// Coefficient files tried, in order, when none is given on the command line.
 const DEFAULT_PATHS: [&str; 2] = ["data/moon_1439.bin", "data/moon_719.bin"];
@@ -27,8 +31,21 @@ pub fn run() -> eframe::Result {
     eframe::run_native(
         "moonfft",
         options,
-        Box::new(|cc| crate::create_app(cc, coeffs)),
+        Box::new(|cc| crate::create_app(cc, coeffs, load_splats())),
     )
+}
+
+/// Loads the splat model at [`SPLAT_PATH`]; `None` (with a warning if it exists but is
+/// unreadable) otherwise.
+fn load_splats() -> Option<Model> {
+    let path = Path::new(SPLAT_PATH);
+    if !path.exists() {
+        return None;
+    }
+
+    Model::load(path)
+        .inspect_err(|e| eprintln!("{SPLAT_PATH}: {e}; splat basis disabled"))
+        .ok()
 }
 
 /// Loads the file named on the command line, or the first default file that exists.

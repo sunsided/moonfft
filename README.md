@@ -160,6 +160,24 @@ is little empty space for splats to skip, and harmonics are already close to the
 basis. What splats would gain is evaluation speed rather than size. A point depends only on
 the few splats near it, while the harmonic series needs all (L + 1)² terms.
 
+To see a fit in the viewer, save it and start the viewer:
+
+```sh
+task splat -- gauss 90 800 3 --save=data/splats.bin    # ~1 min on 20 threads
+task run
+```
+
+The viewer then shows a *Basis* switch. *Harmonics* is the series at the chosen degree.
+*Splats* is the saved model. *Difference* is the splats minus the harmonics at the chosen
+degree, coloured blue (splats lower) to red (splats higher) over ±600 m. From left to
+right below: harmonics at L = 339 (115 600 values), splats (95 769 values) and their
+difference. The splats are slightly blobbier, and the difference is noise at the
+resolution limit.
+
+![Harmonics at L = 339, the splat model, and their difference](docs/splats.jpg)
+
+The web build has no splat model, because the fit takes too long for CI.
+
 Not tested: degrees above 359 (which needs `ldem_16`), stretched (anisotropic) splats, and
 starting from a crater catalogue.
 
