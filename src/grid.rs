@@ -64,7 +64,7 @@ impl Grid {
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "both are whole numbers inside the grid"
+            reason = "both are whole non-negative numbers; x0 can equal cols after rounding, which the modulo wraps to column 0"
         )]
         let (j0, k0) = (y0 as usize, x0 as usize % self.cols);
         let (j1, k1) = ((j0 + 1).min(self.rows - 1), (k0 + 1) % self.cols);

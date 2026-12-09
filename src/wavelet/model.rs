@@ -240,5 +240,14 @@ mod tests {
         // Wraps from the last column (315°) to the first (45°) across 0°.
         let v = grid.sample(std::f64::consts::FRAC_PI_4, 0.0);
         assert!((v - 2.0).abs() < 1e-12, "{v}");
+        // Just west of column 0's centre, `rem_euclid` rounds the position up to exactly
+        // `cols`; that must wrap to column 0 and stay inside the row.
+        let x = std::f64::consts::FRAC_PI_4.next_down();
+        assert_eq!(
+            ((x / std::f64::consts::TAU) * 4.0 - 0.5).rem_euclid(4.0),
+            4.0
+        );
+        let v = grid.sample(std::f64::consts::FRAC_PI_4, x);
+        assert!(v.abs() < 1e-12, "{v}");
     }
 }
