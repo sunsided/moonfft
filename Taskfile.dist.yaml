@@ -1,0 +1,162 @@
+version: '3'
+
+vars:
+  # Truncation degree for `analyze`; ldem_16 supports up to 1439.
+  L: '{{ .L | default "1439" }}'
+  BIN: target/release/moonfft
+  COEFFS: data/moon_{{.L}}.bin
+
+tasks:
+  default:
+    cmds:
+      - task --list --sort=none
+    silent: true
+
+  build:
+    desc: Build the CLI and the viewer (release)
+    preconditions: &cargo
+      - sh: command -v cargo
+        msg: "cargo not found — install Rust from https://rustup.rs/"
+    cmds:
+      - cargo build --release --all-targets --features viewer
+
+  run:
+    desc: Open the egui viewer (derives coefficients first if missing)
+    aliases: [viewer, view]
+    deps: [analyze]
+    preconditions: *cargo
+    cmds:
+      - cargo run --release --features viewer --bin viewer -- {{.COEFFS}}
+
+  test:
+    desc: Run all tests
+    preconditions: *cargo
+    cmds:
+      - cargo test --release --features viewer {{.CLI_ARGS}}
+
+  fmt:
+    desc: Format the code
+    aliases: [format]
+    preconditions: *cargo
+    cmds:
+      - cargo fmt
+
+  lint:
+    desc: Pedantic clippy, warnings as errors
+    preconditions: *cargo
+    cmds:
+      - cargo clippy --release --all-targets --features viewer -- -D warnings
+
+  lint:fix:
+    desc: Apply clippy's automatic fixes
+    aliases: [fix]
+    preconditions: *cargo
+    cmds:
+      - cargo clippy --release --all-targets --features viewer --fix --allow-dirty -- -D warnings
+
+  docs:
+    desc: Build API docs, private items included
+    preconditions: *cargo
+    cmds:
+      - cargo doc --no-deps --document-private-items --features viewer
+
+  docs:open:
+    desc: Build and open API docs
+    preconditions: *cargo
+    cmds:
+      - cargo doc --no-deps --document-private-items --features viewer --open
+
+  check:
+    desc: Format check and lint
+    preconditions: *cargo
+    cmds:
+      - cargo fmt --check
+      - task: lint
+
+  ci:
+    desc: Everything CI runs (checks, then tests)
+    cmds:
+      - task: check
+      - task: test
+
+  clean:
+    desc: Remove build output (keeps downloaded data)
+    status:
+      - test ! -d target
+    cmds:
+      - cargo clean
+
+  wasm:build:
+    desc: Build the browser viewer into dist/ (embeds the L=719 coefficients)
+    preconditions: &wasm
+      - sh: command -v trunk
+        msg: "trunk not found — cargo install --locked trunk"
+      - sh: rustup target list --installed | grep -q wasm32-unknown-unknown
+        msg: "wasm32 target missing — rustup target add wasm32-unknown-unknown"
+    cmds:
+      - task: analyze
+        vars: {L: '719'}
+      - trunk build --release {{.CLI_ARGS}}
+
+  wasm:serve:
+    desc: Serve the browser viewer at http://127.0.0.1:8080 with live reload
+    aliases: [dev]
+    preconditions: *wasm
+    cmds:
+      - task: analyze
+        vars: {L: '719'}
+      - trunk serve --release
+
+  formula:
+    desc: "Write out the whole series, one term per line (task formula -- 10 for L ≤ 10)"
+    deps: [analyze]
+    cmds:
+      - '{{.BIN}} formula {{.COEFFS}} {{.CLI_ARGS}}'
+
+  data:
+    desc: Download ldem_16 and the reference coefficient models into data/
+    preconditions:
+      - sh: command -v curl && command -v md5sum
+        msg: "curl and md5sum are required"
+    status:
+      - test -f data/ldem_16.img -a -f data/Moon_LOLA_shape_719.bshc.gz -a -f data/Moon_LOLA_shape_1439.bshc.gz
+    cmds:
+      - scripts/fetch-data.sh
+
+  analyze:
+    desc: "Derive coefficients from ldem_16 (task analyze L=719)"
+    deps: [data]
+    preconditions: *cargo
+    sources: [data/ldem_16.img, src/**/*.rs]
+    generates: ['{{.COEFFS}}']
+    cmds:
+      - cargo build --release --bin moonfft
+      - '{{.BIN}} analyze data/ldem_16.lbl {{.L}} {{.COEFFS}}'
+
+  compare:
+    desc: Compare derived coefficients with the published model of the same degree
+    deps: [analyze]
+    requires:
+      vars:
+        - name: L
+          enum: ['719', '1439']
+    cmds:
+      - '{{.BIN}} compare {{.COEFFS}} data/Moon_LOLA_shape_{{.L}}.bshc.gz'
+
+  residual:
+    desc: "RMS/max misfit to ldem_16 per truncation degree (task residual -- 179 359 719)"
+    deps: [analyze]
+    cmds:
+      - '{{.BIN}} residual {{.COEFFS}} data/ldem_16.lbl {{ .CLI_ARGS | default .L }}'
+
+  eval:
+    desc: "Height at a point (task eval -- -43.31 348.78)"
+    deps: [analyze]
+    cmds:
+      - '{{.BIN}} eval {{.COEFFS}} {{.CLI_ARGS}}'
+
+  render:
+    desc: Render an 8-bit PGM height map to data/moon_{{.L}}.pgm
+    deps: [analyze]
+    cmds:
+      - '{{.BIN}} grid {{.COEFFS}} 720 data/moon_{{.L}}.pgm'
