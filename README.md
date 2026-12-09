@@ -138,6 +138,31 @@ The table has two separate effects:
   rest of the difference may be a latitude component, which the scan did not test, or
   the different source product: `ldem_64_float` is labelled "preliminary".
 
+## Experiment: Gaussian splats instead of harmonics
+
+Could the same surface be described with fewer numbers as a sum of Gaussian bumps on the
+sphere ("splats")? `moonfft splat` (or `task splat`) tests this. It keeps the harmonics up
+to L = 90 for the global shape and fits splats to what is left. The splats are placed
+greedily, coarse to fine, and then refined jointly with Adam. The comparison is a pure
+harmonic expansion of the same grid. Each row below is the number of values needed for
+the same area-weighted RMS misfit on `ldem_4` (720 × 1440, 800 Adam steps):
+
+| kernel (values per splat)            | splats | RMS (m) | values | harmonics needed | ratio |
+|--------------------------------------|--------|---------|--------|------------------|-------|
+| Gaussian (4)                         | 11 392 | 366.5   | 53.8 k | 63.1 k (L=250)   | 1.17  |
+| Gaussian (4)                         | 21 872 | 278.5   | 95.8 k | 115.6 k (L=339)  | 1.21  |
+| crater: Gaussian minus wider one (5) | 15 227 | 303.2   | 84.4 k | 96.5 k (L=310)   | 1.14  |
+| crater: Gaussian minus wider one (5) | 32 287 | 231.3   | 170 k  | ≈170 k (≈L=411)  | ≈1.0  |
+
+Splats save 15–20 % at best, and the crater-shaped kernel does no better than plain
+Gaussians. Lunar topography has craters at every scale, with a power-law spectrum, so there
+is little empty space for splats to skip, and harmonics are already close to the best
+basis. What splats would gain is evaluation speed rather than size. A point depends only on
+the few splats near it, while the harmonic series needs all (L + 1)² terms.
+
+Not tested: degrees above 359 (which needs `ldem_16`), stretched (anisotropic) splats, and
+starting from a crater catalogue.
+
 ## Limits
 
 - The Legendre recursion runs in f64 with Holmes & Featherstone scaling, which is good to

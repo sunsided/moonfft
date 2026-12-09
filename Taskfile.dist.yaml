@@ -86,6 +86,15 @@ tasks:
     cmds:
       - cargo clean
 
+  splat:
+    desc: "Gaussian-splat experiment on ldem_4 (task splat -- gauss 90 800 30 10 3)"
+    deps: [data]
+    preconditions: *cargo
+    cmds:
+      - test -f data/ldem_4.img || (cd data && curl -fsSLO https://pds-geosciences.wustl.edu/lro/lro-l-lola-3-rdr-v1/lrolol_1xxx/data/lola_gdr/cylindrical/img/ldem_4.lbl && curl -fsSLO https://pds-geosciences.wustl.edu/lro/lro-l-lola-3-rdr-v1/lrolol_1xxx/data/lola_gdr/cylindrical/img/ldem_4.img)
+      - cargo build --release --bin moonfft
+      - nice -n 19 {{.BIN}} splat data/ldem_4.lbl {{ .CLI_ARGS | default "gauss 90 800 30 10 3" }}
+
   wasm:build:
     desc: Build the browser viewer into dist/ (embeds the L=719 coefficients)
     preconditions: &wasm
