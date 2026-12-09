@@ -407,7 +407,7 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 
 /// A non-negative whole `f64` as an index.
-fn to_index(v: f64) -> usize {
+pub(crate) fn to_index(v: f64) -> usize {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,

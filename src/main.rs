@@ -10,7 +10,8 @@ use moonfft::coeffs::Coeffs;
 use moonfft::grid::Grid;
 use moonfft::real;
 use moonfft::synthesis::{self, Evaluator};
-use moonfft::{REFERENCE_RADIUS, analysis, ldem, splat};
+use moonfft::wavelet::{self, Ranking, Wavelet};
+use moonfft::{REFERENCE_RADIUS, analysis, crater, ldem, splat};
 
 /// Result type of every subcommand.
 type Res = Result<(), Box<dyn Error>>;
@@ -27,6 +28,12 @@ const USAGE: &str = "usage:
                    fit splats (Gaussians, or crater-shaped differences of Gaussians) to
                    the LDEM minus its degree-L0 expansion and compare parameter counts
                    with a pure spherical-harmonic fit
+  moonfft wavelet  <ldem.lbl> haar|cdf97 <L0> <levels> <kept>... [--save=<out>]
+                   keep the largest wavelet coefficients (and, for comparison, the
+                   largest harmonic coefficients) of the same residual
+  moonfft craters  <ldem.lbl> <catalogue.txt> <L0> <count>...
+                   remove the best radial profile around the largest catalogued
+                   craters: an upper bound for any isotropic crater-shaped basis
 <coeffs> is our .bin or a pyshtools .bshc[.gz] file.";
 
 fn main() {
@@ -47,6 +54,12 @@ fn main() {
         }
         ["splat", lbl, kernel, l0, steps, gains @ ..] if !gains.is_empty() => {
             splat(lbl, kernel, l0, steps, gains)
+        }
+        ["wavelet", lbl, family, l0, levels, kept @ ..] if !kept.is_empty() => {
+            wavelet(lbl, family, l0, levels, kept)
+        }
+        ["craters", lbl, catalogue, l0, counts @ ..] if !counts.is_empty() => {
+            craters(lbl, catalogue, l0, counts)
         }
         _ => Err(USAGE.into()),
     };
@@ -243,17 +256,7 @@ fn splat(lbl: &str, kernel: &str, l0: &str, steps: &str, gains: &[&str]) -> Res 
     let coeffs = analysis::analyze(&dem, lmax);
     let baseline = harmonic_baseline(&dem, &coeffs, l0, lmax);
 
-    let base = synthesis::grid(&coeffs.truncate(l0), dem.rows, dem.cols);
-    let target = Grid {
-        rows: dem.rows,
-        cols: dem.cols,
-        data: dem
-            .data
-            .iter()
-            .zip(&base.data)
-            .map(|(d, b)| d - b)
-            .collect(),
-    };
+    let target = detail(&dem, &coeffs, l0);
     let lattice = splat::Lattice::new(dem.rows, dem.cols);
     let sigma = lattice.row_step()..=1.0 / real(l0);
     println!(
@@ -279,17 +282,7 @@ fn splat(lbl: &str, kernel: &str, l0: &str, steps: &str, gains: &[&str]) -> Res 
             .copied()
             .unwrap_or(greedy_rms);
         let params = (l0 + 1).pow(2) + splat::params(halo) * splats.len();
-        let (degree, sh_params, ratio) = match equivalent_degree(&baseline, rms) {
-            Some(l) => {
-                let p = (l + 1.0).powi(2);
-                (
-                    format!("{l:.0}"),
-                    format!("{p:.0}"),
-                    format!("{:.2}", p / real(params)),
-                )
-            }
-            None => (format!(">{lmax}"), "-".into(), "-".into()),
-        };
+        let (degree, sh_params, ratio) = equivalent(&baseline, rms, real(params), lmax);
         println!(
             "{gain:>8} {:>8} {greedy_rms:>10.2} {rms:>10.2} {params:>9} {degree:>8} {sh_params:>7} {ratio:>6}   ({:.1} s)",
             splats.len(),
@@ -308,6 +301,255 @@ fn splat(lbl: &str, kernel: &str, l0: &str, steps: &str, gains: &[&str]) -> Res 
     }
 
     Ok(())
+}
+
+/// Wavelet experiment: how many coefficients does a k-term wavelet approximation need for a
+/// given misfit, compared with spherical harmonics on the same grid? `family` is `haar` or
+/// `cdf97`.
+///
+/// Like [`splat`], it approximates what the degree-`l0` expansion leaves. Each `kept` count
+/// gives one row. A kept coefficient costs its value plus its position. The position cost
+/// is the entropy of the keep/drop mask, `N·H(k/N)` bits, given in 32-bit values. The second
+/// table keeps the largest harmonic coefficients above `l0` instead of truncating by degree,
+/// which separates the gain of choosing coefficients from the gain of a local basis.
+fn wavelet(lbl: &str, family: &str, l0: &str, levels: &str, kept: &[&str]) -> Res {
+    let (l0, levels): (usize, usize) = (l0.parse()?, levels.parse()?);
+    let family = match family {
+        "haar" => Wavelet::Haar,
+        "cdf97" => Wavelet::Cdf97,
+        _ => return Err(format!("unknown wavelet {family:?}: haar or cdf97").into()),
+    };
+    let (save, kept): (Vec<&str>, Vec<&str>) = kept.iter().partition(|k| k.starts_with("--save="));
+    let save = save.last().and_then(|s| s.strip_prefix("--save="));
+    let kept = kept
+        .iter()
+        .map(|k| k.parse())
+        .collect::<Result<Vec<usize>, _>>()?;
+    let dem = ldem::read(Path::new(lbl))?;
+    let block = 1 << levels;
+    if !dem.rows.is_multiple_of(block) || !dem.cols.is_multiple_of(block) || dem.rows < 2 * block {
+        return Err(format!(
+            "a {}×{} grid cannot take {levels} levels",
+            dem.rows, dem.cols
+        )
+        .into());
+    }
+
+    let lmax = dem.rows / 2 - 1;
+    let coeffs = analysis::analyze(&dem, lmax);
+    let baseline = harmonic_baseline(&dem, &coeffs, l0, lmax);
+    let target = detail(&dem, &coeffs, l0);
+    let lattice = splat::Lattice::new(dem.rows, dem.cols);
+    let base = real((l0 + 1).pow(2));
+
+    let mut transformed = target.clone();
+    family.forward(&mut transformed, levels);
+    let ranking = Ranking::new(&transformed, family, levels);
+    let total = transformed.data.len();
+    println!(
+        "\n{family:?} wavelets, {levels} levels, on the L={l0} residual (rms {:.1} m), {total} coefficients",
+        lattice.rms(&target)
+    );
+    let approximate = |k: usize| {
+        let mut approx = ranking.keep(&transformed, k);
+        family.inverse(&mut approx, levels);
+        approx
+    };
+    sparse_table(
+        &target,
+        &lattice,
+        &baseline,
+        lmax,
+        base,
+        total,
+        &kept,
+        approximate,
+    );
+    if let (Some(path), Some(&k)) = (save, kept.last()) {
+        let model = wavelet::model::Model::new(
+            coeffs.truncate(l0),
+            family,
+            levels,
+            ranking.keep(&transformed, k),
+        );
+        model.save(Path::new(path))?;
+        println!(
+            "saved {} coefficients on L={l0} to {path}",
+            model.kept.len()
+        );
+    }
+
+    // Every C_lm and S_lm with l > l0 (S_l0 is identically 0 and not counted).
+    let mut terms: Vec<(f64, usize, usize, bool)> = (l0 + 1..=lmax)
+        .flat_map(|l| (0..=l).map(move |m| (l, m)))
+        .flat_map(|(l, m)| {
+            let (c, s) = coeffs.get(l, m);
+            let sine = (m > 0).then_some((s * s, l, m, true));
+            std::iter::once((c * c, l, m, false)).chain(sine)
+        })
+        .collect();
+    terms.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    println!(
+        "\nlargest harmonic coefficients above L={l0}, {} candidates",
+        terms.len()
+    );
+    let approximate = |k: usize| {
+        let mut sparse = moonfft::coeffs::Coeffs::zeros(lmax);
+        for &(_, l, m, sine) in terms.iter().take(k) {
+            let (c, s) = coeffs.get(l, m);
+            let (old_c, old_s) = sparse.get(l, m);
+            if sine {
+                sparse.set(l, m, old_c, s);
+            } else {
+                sparse.set(l, m, c, old_s);
+            }
+        }
+        synthesis::grid(&sparse, dem.rows, dem.cols)
+    };
+    sparse_table(
+        &target,
+        &lattice,
+        &baseline,
+        lmax,
+        base,
+        terms.len(),
+        &kept,
+        approximate,
+    );
+
+    Ok(())
+}
+
+/// Craterlet bound: removes the least-squares radial profile around the `count` largest
+/// craters of `catalogue` (see [`crater::remove_profile`]) from what the degree-`l0`
+/// expansion leaves, and charges 5 values per crater, the price of a parametric craterlet
+/// with centre, radius, depth and one shape parameter. The profile itself is free, so the
+/// misfit is a lower bound for any such craterlet at the catalogued centres.
+fn craters(lbl: &str, catalogue: &str, l0: &str, counts: &[&str]) -> Res {
+    let l0: usize = l0.parse()?;
+    let mut counts = counts
+        .iter()
+        .map(|k| k.parse())
+        .collect::<Result<Vec<usize>, _>>()?;
+    counts.sort_unstable();
+    let catalogue = crater::read(Path::new(catalogue))?;
+    let dem = ldem::read(Path::new(lbl))?;
+    let lmax = dem.rows / 2 - 1;
+    let coeffs = analysis::analyze(&dem, lmax);
+    let baseline = harmonic_baseline(&dem, &coeffs, l0, lmax);
+    let mut residual = detail(&dem, &coeffs, l0);
+    let lattice = splat::Lattice::new(dem.rows, dem.cols);
+    println!(
+        "\nradial profiles of the largest of {} craters on the L={l0} residual (rms {:.1} m)",
+        catalogue.len(),
+        lattice.rms(&residual)
+    );
+    println!(
+        "{:>9} {:>9} {:>10} {:>9} {:>8} {:>7} {:>6}",
+        "craters", "min D km", "rms (m)", "values", "SH ≈ L", "SH par", "ratio"
+    );
+    let mut done = 0;
+    for count in counts {
+        let count = count.min(catalogue.len());
+        for c in &catalogue[done..count] {
+            crater::remove_profile(&mut residual, &lattice, c, REFERENCE_RADIUS);
+        }
+        done = count;
+        let rms = lattice.rms(&residual);
+        let values = real((l0 + 1).pow(2) + 5 * count);
+        let (degree, sh_params, ratio) = equivalent(&baseline, rms, values, lmax);
+        let smallest = catalogue[..count].last().map_or(0.0, |c| c.diameter / 1e3);
+        println!(
+            "{count:>9} {smallest:>9.1} {rms:>10.2} {values:>9.0} {degree:>8} {sh_params:>7} {ratio:>6}"
+        );
+    }
+
+    Ok(())
+}
+
+/// Prints one row per count in `kept`: the RMS of `target − approximate(k)` and the value
+/// count against the harmonic baseline, with and without the cost of the kept positions
+/// among `candidates`. `base` is the value count of the degree-L0 expansion underneath.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one table, every column has its own input"
+)]
+fn sparse_table(
+    target: &Grid,
+    lattice: &splat::Lattice,
+    baseline: &[(f64, f64)],
+    lmax: usize,
+    base: f64,
+    candidates: usize,
+    kept: &[usize],
+    approximate: impl Fn(usize) -> Grid,
+) {
+    println!(
+        "{:>9} {:>10} {:>9} {:>9} {:>8} {:>7} {:>6} {:>8}",
+        "kept", "rms (m)", "values", "+index", "SH ≈ L", "SH par", "ratio", "ratio+ix"
+    );
+    for &k in kept {
+        let k = k.min(candidates);
+        let mut error = approximate(k);
+        for (e, t) in error.data.iter_mut().zip(&target.data) {
+            *e = t - *e;
+        }
+        let rms = lattice.rms(&error);
+        let values = base + real(k);
+        let indexed = values + mask_entropy(k, candidates) / 32.0;
+        let (degree, sh_params, ratio) = equivalent(baseline, rms, values, lmax);
+        let (_, _, ratio_indexed) = equivalent(baseline, rms, indexed, lmax);
+        println!(
+            "{k:>9} {rms:>10.2} {values:>9.0} {indexed:>9.0} {degree:>8} {sh_params:>7} {ratio:>6} {ratio_indexed:>8}"
+        );
+    }
+}
+
+/// Bits to say which `k` of `n` candidates are kept: `n·H(k/n)`.
+fn mask_entropy(k: usize, n: usize) -> f64 {
+    let p = real(k) / real(n);
+    if p <= 0.0 || p >= 1.0 {
+        return 0.0;
+    }
+
+    -real(n) * (p * p.log2() + (1.0 - p) * (1.0 - p).log2())
+}
+
+/// `dem` minus its expansion truncated at degree `l0`: what a detail basis has to fit.
+fn detail(dem: &Grid, coeffs: &Coeffs, l0: usize) -> Grid {
+    let base = synthesis::grid(&coeffs.truncate(l0), dem.rows, dem.cols);
+
+    Grid {
+        rows: dem.rows,
+        cols: dem.cols,
+        data: dem
+            .data
+            .iter()
+            .zip(&base.data)
+            .map(|(d, b)| d - b)
+            .collect(),
+    }
+}
+
+/// Equivalent harmonic degree, its value count and the ratio of that count to `params`,
+/// formatted for a table; `>lmax` and dashes when the baseline never gets that low.
+fn equivalent(
+    baseline: &[(f64, f64)],
+    rms: f64,
+    params: f64,
+    lmax: usize,
+) -> (String, String, String) {
+    match equivalent_degree(baseline, rms) {
+        Some(l) => {
+            let p = (l + 1.0).powi(2);
+            (
+                format!("{l:.0}"),
+                format!("{p:.0}"),
+                format!("{:.2}", p / params),
+            )
+        }
+        None => (format!(">{lmax}"), "-".into(), "-".into()),
+    }
 }
 
 /// RMS misfit of the truncated expansion at degrees from `l0` to `lmax`, printed as a table.

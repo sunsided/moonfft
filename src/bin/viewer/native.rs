@@ -1,12 +1,14 @@
 //! Desktop entry point: coefficients from a file, a native window.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use eframe::egui;
 use moonfft::coeffs::Coeffs;
-use moonfft::splat::model::Model;
 
-/// Splat model shown as an alternative basis when present (`task splat -- … --save=…`).
+use crate::terrain::Alternative;
+
+/// Model shown as an alternative basis when no second argument names one: the splats of
+/// `task splat -- … --save=…`.
 const SPLAT_PATH: &str = "data/splats.bin";
 
 /// Coefficient files tried, in order, when none is given on the command line.
@@ -31,20 +33,23 @@ pub fn run() -> eframe::Result {
     eframe::run_native(
         "moonfft",
         options,
-        Box::new(|cc| crate::create_app(cc, coeffs, load_splats())),
+        Box::new(|cc| crate::create_app(cc, coeffs, load_alternative())),
     )
 }
 
-/// Loads the splat model at [`SPLAT_PATH`]; `None` (with a warning if it exists but is
-/// unreadable) otherwise.
-fn load_splats() -> Option<Model> {
-    let path = Path::new(SPLAT_PATH);
+/// Loads the splat or wavelet model named as the second argument, else the one at
+/// [`SPLAT_PATH`] if it exists; `None` (with a warning if the file is unreadable) otherwise.
+fn load_alternative() -> Option<Alternative> {
+    let path = std::env::args_os()
+        .nth(2)
+        .map_or_else(|| PathBuf::from(SPLAT_PATH), PathBuf::from);
     if !path.exists() {
         return None;
     }
 
-    Model::load(path)
-        .inspect_err(|e| eprintln!("{SPLAT_PATH}: {e}; splat basis disabled"))
+    std::fs::read(&path)
+        .and_then(|bytes| Alternative::from_bytes(&bytes))
+        .inspect_err(|e| eprintln!("{}: {e}; alternative basis disabled", path.display()))
         .ok()
 }
 
