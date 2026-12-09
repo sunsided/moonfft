@@ -34,6 +34,10 @@ const ADAM: (f64, f64, f64) = (0.9, 0.999, 1e-8);
 /// least-squares amplitude (and halo amplitude when `halo` is set). A candidate is kept when
 /// it lowers the mean squared error by more than `threshold` m²; kept splats are subtracted
 /// before the next, finer width.
+///
+/// # Panics
+///
+/// Panics unless `0 < sigma.start() <= sigma.end() < ∞`.
 #[must_use]
 pub fn greedy(
     target: &Grid,
@@ -42,6 +46,11 @@ pub fn greedy(
     threshold: f64,
     halo: bool,
 ) -> Vec<Splat> {
+    assert!(
+        *sigma.start() > 0.0 && sigma.start() <= sigma.end() && sigma.end().is_finite(),
+        "splat widths must satisfy 0 < min <= max < ∞, got {sigma:?}"
+    );
+
     let mut residual = target.clone();
     let mut splats = Vec::new();
     let mut width = *sigma.end();
@@ -152,7 +161,12 @@ fn apply(
         .map(|i| c[i] - splat.sigma * (d[0] * east[i] + d[1] * north[i]))
         .collect();
     let norm = moved.iter().map(|v| v * v).sum::<f64>().sqrt();
-    splat.centre = [moved[0] / norm, moved[1] / norm, moved[2] / norm];
+    // A tangent step of chord length near 1 or more would no longer be a small move on the
+    // sphere (and near √2 can pass through the origin); keep the centre instead.
+    if norm.is_finite() && norm > 0.5 {
+        splat.centre = [moved[0] / norm, moved[1] / norm, moved[2] / norm];
+    }
+
     splat.sigma = (splat.sigma * (-d[2]).exp()).clamp(*sigma.start(), *sigma.end());
     splat.amplitude -= d[3] * scale;
     splat.halo -= d[4] * scale;

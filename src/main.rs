@@ -229,6 +229,10 @@ fn splat(lbl: &str, kernel: &str, l0: &str, steps: &str, gains: &[&str]) -> Res 
         gains.iter().partition(|g| g.starts_with("--save="));
     let save = save.last().and_then(|s| s.strip_prefix("--save="));
     let (l0, steps): (usize, usize) = (l0.parse()?, steps.parse()?);
+    if l0 == 0 {
+        return Err("L0 must be at least 1: the widest splat is 1/L0 radians".into());
+    }
+
     let halo = match kernel {
         "gauss" => false,
         "crater" => true,
@@ -325,14 +329,35 @@ fn harmonic_baseline(dem: &Grid, coeffs: &Coeffs, l0: usize, lmax: usize) -> Vec
 }
 
 /// Degree at which the harmonic baseline reaches `rms`, interpolating log RMS linearly in L;
-/// `None` when even the highest degree is worse.
+/// `None` when even the highest degree is worse (including `rms` of zero).
 fn equivalent_degree(baseline: &[(f64, f64)], rms: f64) -> Option<f64> {
     if rms >= baseline.first()?.1 {
         return Some(baseline[0].0);
     }
 
+    if rms <= 0.0 {
+        return None;
+    }
+
     baseline.windows(2).find_map(|w| {
         let ((l1, r1), (l2, r2)) = (w[0], w[1]);
-        (r1 >= rms && rms >= r2).then(|| l1 + (l2 - l1) * (r1 / rms).ln() / (r1 / r2).ln())
+        // A flat stretch (r1 == r2) cannot bracket a lower rms; skip it rather than divide by 0.
+        (r1 > r2 && r1 >= rms && rms >= r2)
+            .then(|| l1 + (l2 - l1) * (r1 / rms).ln() / (r1 / r2).ln())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equivalent_degree_interpolates_and_stays_finite() {
+        let baseline = [(90.0, 700.0), (100.0, 700.0), (110.0, 600.0)];
+        let l = equivalent_degree(&baseline, 650.0).expect("650 m lies between 700 and 600");
+        assert!(l > 100.0 && l < 110.0, "{l}");
+        assert_eq!(equivalent_degree(&baseline, 800.0), Some(90.0));
+        assert_eq!(equivalent_degree(&baseline, 500.0), None);
+        assert_eq!(equivalent_degree(&baseline, 0.0), None);
+    }
 }
