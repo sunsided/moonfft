@@ -78,7 +78,8 @@ task wasm:serve     # http://127.0.0.1:8080, live reload
 task wasm:build     # static site in dist/
 ```
 
-The viewer also runs in the browser (WebGPU, or WebGL2 as a fallback). Trunk builds it
+The viewer also runs in the browser, through WebGL2. WebGPU is off because Chrome's WebGPU on
+Linux/Vulkan can fail at device creation and leave a black page. Trunk builds it
 from `index.html`. The L = 719 coefficients (4 MB) are compiled into the wasm, which makes
 the site self-contained and about 15 MB in size. Browsers have no threads here, so changing
 the degree runs the synthesis on the UI thread, and the page freezes for 1 to 2 s.

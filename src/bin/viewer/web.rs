@@ -40,11 +40,29 @@ async fn run() -> Result<(), String> {
     eframe::WebRunner::new()
         .start(
             canvas,
-            eframe::WebOptions::default(),
+            options(),
             Box::new(|cc| crate::create_app(cc, coeffs)),
         )
         .await
         .map_err(|e| format!("{e:?}"))
+}
+
+/// Web options that render through WebGL2 only.
+///
+/// WebGPU is skipped on purpose: Chrome's WebGPU on Linux/Vulkan can fail at device creation
+/// (`VK_ERROR_OUT_OF_DEVICE_MEMORY`) and leave a black canvas, and the globe shader needs
+/// nothing WebGL2 lacks.
+fn options() -> eframe::WebOptions {
+    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+
+    eframe::WebOptions {
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 /// The page's document.
