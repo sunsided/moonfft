@@ -34,13 +34,12 @@ use web_time::Instant;
 
 use eframe::egui::{self, Color32, RichText, Sense, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use moonfft::coeffs::Coeffs;
-use moonfft::splat::model::Model;
 use moonfft::synthesis::Evaluator;
 use moonfft::{REFERENCE_RADIUS, real};
 
 use crate::render::{Look, Palette, View};
 use crate::spin::Spin;
-use crate::terrain::{Basis, Request, Terrain, Worker};
+use crate::terrain::{Alternative, Basis, Request, Terrain, Worker};
 
 /// Allowed globe zoom: disc radius as a fraction of half the shorter view side.
 const ZOOM_RANGE: std::ops::RangeInclusive<f64> = 0.4..=40.0;
@@ -66,7 +65,7 @@ fn main() {
 fn create_app(
     cc: &eframe::CreationContext<'_>,
     coeffs: Coeffs,
-    splats: Option<Model>,
+    alternative: Option<Alternative>,
 ) -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
     theme::apply(&cc.egui_ctx);
     let state = cc
@@ -75,7 +74,7 @@ fn create_app(
         .ok_or("the viewer needs the wgpu renderer")?;
     gpu::install(state);
 
-    Ok(Box::new(App::new(coeffs, splats, &cc.egui_ctx)))
+    Ok(Box::new(App::new(coeffs, alternative, &cc.egui_ctx)))
 }
 
 /// Which projection the central view shows.
@@ -126,7 +125,7 @@ struct App {
     rms: Vec<f64>,
     /// Truncation degree selected in the UI.
     degree: usize,
-    /// What the surface shows: harmonics, splats, or their difference.
+    /// What the surface shows: harmonics, the alternative model, or their difference.
     basis: Basis,
     /// Request last sent to the worker.
     requested: Request,
@@ -150,10 +149,10 @@ struct App {
 
 impl App {
     /// Creates the app and starts synthesising the default view.
-    fn new(coeffs: Coeffs, splats: Option<Model>, ctx: &egui::Context) -> Self {
+    fn new(coeffs: Coeffs, alternative: Option<Alternative>, ctx: &egui::Context) -> Self {
         let rms = coeffs.degree_power().iter().map(|p| p.sqrt()).collect();
         let degree = coeffs.lmax.min(719);
-        let mut worker = Worker::new(coeffs, splats);
+        let mut worker = Worker::new(coeffs, alternative);
         let requested = Request {
             lmax: degree,
             basis: Basis::Harmonics,
@@ -219,7 +218,7 @@ impl App {
                 palette: Palette::Difference,
                 ..self.look
             },
-            Basis::Harmonics | Basis::Splats => self.look,
+            Basis::Harmonics | Basis::Model => self.look,
         }
     }
 }
@@ -255,7 +254,7 @@ impl App {
         ui.add_space(14.0);
 
         self.degree_section(ui);
-        if self.worker.splats().is_some() {
+        if self.worker.alternative().is_some() {
             section(ui, "Basis");
             self.basis_section(ui);
         }
@@ -320,34 +319,37 @@ impl App {
         }
     }
 
-    /// Switch between harmonics, the splat model and their difference, with model stats.
+    /// Switch between harmonics, the alternative model and their difference, with model
+    /// stats.
     fn basis_section(&mut self, ui: &mut Ui) {
-        let Some(model) = self.worker.splats() else {
+        let Some(model) = self.worker.alternative() else {
             return;
         };
 
+        let name = model.name();
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.basis, Basis::Harmonics, "Harmonics");
-            ui.selectable_value(&mut self.basis, Basis::Splats, "Splats");
+            ui.selectable_value(&mut self.basis, Basis::Model, name);
             ui.selectable_value(&mut self.basis, Basis::Difference, "Difference");
         });
         stat(
             ui,
-            "splat model",
+            "model",
             &format!(
                 "{} on L={}",
-                group_thousands(model.splats.len()),
-                model.base.lmax
+                model.summary(group_thousands),
+                model.base_degree()
             ),
         );
         stat(ui, "values", &group_thousands(model.params()));
+        let name = name.to_lowercase();
         let hint = match self.basis {
             Basis::Harmonics => "the series truncated at L".to_owned(),
-            Basis::Splats => format!(
-                "L={} harmonics plus Gaussian splats; L is ignored",
-                model.base.lmax
+            Basis::Model => format!(
+                "L={} harmonics plus {name}; L is ignored",
+                model.base_degree()
             ),
-            Basis::Difference => "splats minus harmonics at L; blue lower, red higher".to_owned(),
+            Basis::Difference => format!("{name} minus harmonics at L; blue lower, red higher"),
         };
         ui.label(RichText::new(hint).small().color(theme::MUTED));
     }
@@ -457,7 +459,7 @@ impl App {
         let Some(evaluator) = &mut self.evaluator else {
             return;
         };
-        let model = self.worker.splats();
+        let model = self.worker.alternative();
         let basis = self.terrain.as_ref().map_or(Basis::Harmonics, |t| t.basis);
         let (lat, lon) = (lat.to_degrees(), lon.to_degrees().rem_euclid(360.0));
         let due = self.probe.as_ref().is_none_or(|p| {
@@ -467,7 +469,7 @@ impl App {
         if due {
             let start = Instant::now();
             let height = match (basis, model) {
-                (Basis::Splats, Some(m)) => m.height(lat, lon),
+                (Basis::Model, Some(m)) => m.height(lat, lon),
                 (Basis::Difference, Some(m)) => m.height(lat, lon) - evaluator.height(lat, lon),
                 _ => evaluator.height(lat, lon),
             };

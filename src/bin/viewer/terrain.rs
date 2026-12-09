@@ -1,7 +1,8 @@
 //! Height field synthesised from the coefficients, plus its slopes, for fast shading.
 //!
 //! The field is one of three [`Basis`] choices: the truncated harmonic expansion, a fitted
-//! splat model (see [`moonfft::splat`]), or the difference between the two.
+//! [`Alternative`] model (splats, see [`moonfft::splat`], or wavelets, see
+//! [`moonfft::wavelet`]), or the difference between the two.
 //!
 //! Synthesis runs on a background thread ([`Worker`]); the UI keeps showing the previous
 //! terrain until the new one arrives. In the browser there are no threads: the request runs
@@ -16,9 +17,9 @@ use web_time::Instant;
 
 use moonfft::coeffs::Coeffs;
 use moonfft::grid::Grid;
-use moonfft::splat::model::Model;
 use moonfft::synthesis::{self, Evaluator};
 use moonfft::{REFERENCE_RADIUS, real};
+use moonfft::{splat, wavelet};
 
 /// Heights and surface slopes on a pixel-registered grid, ready for bilinear lookups.
 pub struct Terrain {
@@ -32,7 +33,7 @@ pub struct Terrain {
     slope_east: Vec<f32>,
     /// Northward slope `∂h/∂y` (dimensionless), row-major.
     slope_north: Vec<f32>,
-    /// Degree the harmonics were truncated at (unused for [`Basis::Splats`]).
+    /// Degree the harmonics were truncated at (unused for [`Basis::Model`]).
     pub lmax: usize,
     /// What the heights describe.
     pub basis: Basis,
@@ -56,10 +57,93 @@ pub struct Sample {
 pub enum Basis {
     /// The spherical-harmonic expansion truncated at the chosen degree.
     Harmonics,
-    /// The splat model: low-degree harmonics plus Gaussian splats.
-    Splats,
-    /// Splat model minus the harmonic expansion at the chosen degree.
+    /// The [`Alternative`] model: low-degree harmonics plus splats or wavelets.
+    Model,
+    /// Alternative model minus the harmonic expansion at the chosen degree.
     Difference,
+}
+
+/// A fitted model in another basis, shown next to the harmonics.
+#[derive(Debug, Clone)]
+pub enum Alternative {
+    /// Low-degree harmonics plus Gaussian splats.
+    Splats(splat::model::Model),
+    /// Low-degree harmonics plus kept wavelet coefficients.
+    Wavelets(wavelet::model::Model),
+}
+
+impl Alternative {
+    /// Parses a splat or wavelet model file, whichever its magic says.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidData` if the bytes are neither model.
+    pub fn from_bytes(bytes: &[u8]) -> std::io::Result<Self> {
+        if bytes.starts_with(b"MOONWAV") {
+            wavelet::model::Model::from_bytes(bytes).map(Self::Wavelets)
+        } else {
+            splat::model::Model::from_bytes(bytes).map(Self::Splats)
+        }
+    }
+
+    /// Short name of the basis for buttons and hints.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Splats(_) => "Splats",
+            Self::Wavelets(_) => "Wavelets",
+        }
+    }
+
+    /// What the model holds, with counts formatted by `group`.
+    #[must_use]
+    pub fn summary(&self, group: impl Fn(usize) -> String) -> String {
+        match self {
+            Self::Splats(m) => format!("{} splats", group(m.splats.len())),
+            Self::Wavelets(m) => format!(
+                "{} {:?} coefficients, {} levels",
+                group(m.kept.len()),
+                m.wavelet,
+                m.levels
+            ),
+        }
+    }
+
+    /// Degree of the harmonic base underneath.
+    #[must_use]
+    pub fn base_degree(&self) -> usize {
+        match self {
+            Self::Splats(m) => m.base.lmax,
+            Self::Wavelets(m) => m.base.lmax,
+        }
+    }
+
+    /// Numbers the model costs.
+    #[must_use]
+    pub fn params(&self) -> usize {
+        match self {
+            Self::Splats(m) => m.params(),
+            Self::Wavelets(m) => m.params(),
+        }
+    }
+
+    /// Radius on a pixel-registered `rows × cols` grid, metres.
+    #[must_use]
+    pub fn grid(&self, rows: usize, cols: usize) -> Grid {
+        match self {
+            Self::Splats(m) => m.grid(rows, cols),
+            Self::Wavelets(m) => m.grid(rows, cols),
+        }
+    }
+
+    /// Height in metres above the reference sphere at `lat`/east `lon` in degrees.
+    #[must_use]
+    pub fn height(&self, lat: f64, lon: f64) -> f64 {
+        match self {
+            Self::Splats(m) => m.height(lat, lon),
+            Self::Wavelets(m) => m.height(lat, lon),
+        }
+    }
 }
 
 /// One synthesis request: truncation degree and basis.
@@ -76,19 +160,24 @@ impl Terrain {
     ///
     /// # Panics
     ///
-    /// Panics if `request` needs a splat model and `splats` is `None`.
-    fn synthesize(coeffs: &Coeffs, splats: Option<&Model>, request: Request, rows: usize) -> Self {
+    /// Panics if `request` needs an alternative model and `alternative` is `None`.
+    fn synthesize(
+        coeffs: &Coeffs,
+        alternative: Option<&Alternative>,
+        request: Request,
+        rows: usize,
+    ) -> Self {
         let start = Instant::now();
         let cols = 2 * rows;
         let harmonics = || synthesis::grid(&coeffs.truncate(request.lmax), rows, cols);
         let model = || {
-            splats
-                .expect("splat bases are only offered with a model")
+            alternative
+                .expect("alternative bases are only offered with a model")
                 .grid(rows, cols)
         };
         let grid = match request.basis {
             Basis::Harmonics => harmonics(),
-            Basis::Splats => model(),
+            Basis::Model => model(),
             Basis::Difference => difference(&model(), &harmonics()),
         };
         #[expect(
@@ -214,8 +303,8 @@ pub type Job = (Terrain, Evaluator);
 pub struct Worker {
     /// Full-degree coefficients, shared read-only with worker threads.
     coeffs: Arc<Coeffs>,
-    /// Fitted splat model, if one was loaded.
-    splats: Option<Arc<Model>>,
+    /// Fitted alternative model, if one was loaded.
+    alternative: Option<Arc<Alternative>>,
     /// Grid rows used for every synthesis.
     rows: usize,
     /// Results tagged with their request number.
@@ -233,13 +322,13 @@ pub struct Worker {
 impl Worker {
     /// Creates a worker. Grids get enough rows to resolve the full degree, and at least 1024.
     #[must_use]
-    pub fn new(coeffs: Coeffs, splats: Option<Model>) -> Self {
+    pub fn new(coeffs: Coeffs, alternative: Option<Alternative>) -> Self {
         let (tx, rx) = channel();
         let rows = (coeffs.lmax + 1).max(1024);
 
         Self {
             coeffs: Arc::new(coeffs),
-            splats: splats.map(Arc::new),
+            alternative: alternative.map(Arc::new),
             rows,
             rx,
             tx,
@@ -255,10 +344,10 @@ impl Worker {
         &self.coeffs
     }
 
-    /// The splat model, if one was loaded.
+    /// The alternative model, if one was loaded.
     #[must_use]
-    pub fn splats(&self) -> Option<&Model> {
-        self.splats.as_deref()
+    pub fn alternative(&self) -> Option<&Alternative> {
+        self.alternative.as_deref()
     }
 
     /// Starts synthesising `request`, superseding any running request.
@@ -271,16 +360,16 @@ impl Worker {
             return;
         }
 
-        let (id, rows, coeffs, splats, tx, ctx) = (
+        let (id, rows, coeffs, alternative, tx, ctx) = (
             self.latest,
             self.rows,
             self.coeffs.clone(),
-            self.splats.clone(),
+            self.alternative.clone(),
             self.tx.clone(),
             ctx.clone(),
         );
         std::thread::spawn(move || {
-            run(id, request, rows, (&coeffs, splats.as_deref()), &tx);
+            run(id, request, rows, (&coeffs, alternative.as_deref()), &tx);
             ctx.request_repaint();
         });
     }
@@ -290,7 +379,7 @@ impl Worker {
     /// Runs a deferred request first, blocking this frame.
     pub fn poll(&mut self) -> Option<Job> {
         if let Some((id, request)) = self.deferred.take() {
-            let sources = (self.coeffs.as_ref(), self.splats.as_deref());
+            let sources = (self.coeffs.as_ref(), self.alternative.as_deref());
             run(id, request, self.rows, sources, &self.tx);
         }
 
@@ -311,10 +400,10 @@ fn run(
     id: u64,
     request: Request,
     rows: usize,
-    (coeffs, splats): (&Coeffs, Option<&Model>),
+    (coeffs, alternative): (&Coeffs, Option<&Alternative>),
     tx: &Sender<(u64, Job)>,
 ) {
-    let terrain = Terrain::synthesize(coeffs, splats, request, rows);
+    let terrain = Terrain::synthesize(coeffs, alternative, request, rows);
     let evaluator = Evaluator::new(coeffs.truncate(request.lmax));
     // The UI may have closed; then nobody needs the result.
     let _ = tx.send((id, (terrain, evaluator)));
